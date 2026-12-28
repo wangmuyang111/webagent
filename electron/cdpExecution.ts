@@ -170,25 +170,28 @@ export function createCdpExecution(deps: CdpExecutionDeps) {
       });
     }))()`;
   }
+  // Project resolution: never hardcode or prefer a drive-root project
+  // (drive-c = the whole C: drive). Use the first enabled project that is
+  // not a drive root; fall back to a drive root only when it is the
+  // only thing the user authorized. No project -> null (caller reports).
   let cdpProjectIdCache = null;
   async function cdpResolveProjectId(account) {
     if (cdpProjectIdCache) return cdpProjectIdCache;
     try {
       const res = await deps.callNexusTool('localbridge_project_list', {}, 15000);
-      const projects = (res && (res.projects || res.items)) || [];
-      const pick = projects.find(p => p && p.id === 'drive-c')
-        || projects.find(p => p && p.enabled !== false)
-        || projects[0];
-      if (pick && pick.id) {
+      const projects = ((res && (res.projects || res.items)) || []).filter(p => p && p.id && p.enabled !== false);
+      const isDriveRoot = (p) => /^drive-[a-z]$/i.test(String(p.id)) || /^[a-zA-Z]:[\\/]?$/.test(String(p.path || p.root || ''));
+      const pick = projects.find(p => !isDriveRoot(p)) || projects[0];
+      if (pick) {
         cdpProjectIdCache = pick.id;
         commonLog('cdp-project', account.providerId, account.id, 0, 'projectId=' + pick.id + ' of ' + projects.length);
         return pick.id;
       }
-      commonLog('cdp-project', account.providerId, account.id, 0, 'empty list, fallback drive-c');
+      commonLog('cdp-project', account.providerId, account.id, 0, 'no enabled project');
     } catch (e) {
-      commonLog('cdp-project', account.providerId, account.id, 0, 'err=' + String(e && e.message || e).slice(0, 120) + ' fallback drive-c');
+      commonLog('cdp-project', account.providerId, account.id, 0, 'err=' + String(e && e.message || e).slice(0, 120));
     }
-    return 'drive-c';
+    return null;
   }
   const CDP_OCR_PS = [
     "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
@@ -299,7 +302,11 @@ export function createCdpExecution(deps: CdpExecutionDeps) {
     // Read-only tools run directly only in auto mode.
     {
       const settings = deps.getExecSettings();
-      const reason = !settings.autoExecute ? 'manual' : (!isReadOnly ? 'dangerous' : null);
+      // Clipboard and screen captures are read-only but send private
+      // content to the AI site, so they confirm like side-effect tools.
+      const isPrivacyRead = /^computer_(clipboard_read|screenshot|screen_snapshot)$/.test(cleanTool)
+        || (cleanTool === 'computer' || cleanTool === 'computer_use') && /^(clipboard_read|screenshot|screen_snapshot)$/.test(String(args.action || args.command || '').toLowerCase().replace(/[\s-]+/g, '_'));
+      const reason = !settings.autoExecute ? 'manual' : ((!isReadOnly || isPrivacyRead) ? 'dangerous' : null);
       if (reason) {
         const approved = await deps.confirmExec(account.id, tool, JSON.stringify(args).slice(0, 400), reason);
         if (!approved) {
@@ -323,6 +330,12 @@ export function createCdpExecution(deps: CdpExecutionDeps) {
     const projectScoped = ['command_run', 'exec', 'file_read', 'file_write', 'file_create', 'file_delete', 'file_move', 'file_list', 'directory_list', 'git_status', 'git_commit', 'git_branch_list', 'git_diff', 'git_log'];
     if (projectScoped.includes(cleanTool) && !args.projectId) {
       args.projectId = await cdpResolveProjectId(account);
+      if (!args.projectId) {
+        const hint = '[Nexus 执行结果] tool=' + tool + '\n' + JSON.stringify({ code: 'NO_PROJECT', hint: 'No authorized project folder in Nexus. Ask the user to authorize one in Nexus Control Center > Projects.' });
+        await new Promise(r => setTimeout(r, CDP_BACKFILL_DELAY_MS));
+        try { await view.webContents.executeJavaScript(cdpBackfillScript(hint)); } catch {}
+        return;
+      }
     }
     let execTool = tool;
     // computerAction must be declared BEFORE the isComputer branch assigns
@@ -352,7 +365,7 @@ export function createCdpExecution(deps: CdpExecutionDeps) {
     }
     // Canonical file tool mapping: file_write needs expectedHash (existing
     // file only); creation must go through file_create. Drive-absolute paths
-    // are prohibited unless the project is a drive root (drive-c).
+    // are rejected below; paths stay relative to the resolved project.
     if (cleanTool === 'file_list' || cleanTool === 'directory_list') execTool = 'localbridge_directory_list';
     if (cleanTool === 'file_read') execTool = 'localbridge_file_read';
     if (cleanTool === 'file_create' || cleanTool === 'file_write') {
